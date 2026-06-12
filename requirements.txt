@@ -1,0 +1,6 @@
+moderngl>=5.10
+moderngl-window>=3.0
+pyglet>=2.0
+numpy
+Pillow
+certifi

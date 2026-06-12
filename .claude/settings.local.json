@@ -1,0 +1,7 @@
+{
+  "permissions": {
+    "allow": [
+      "PowerShell(python test_render.py frame.png)"
+    ]
+  }
+}
