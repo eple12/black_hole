@@ -44,7 +44,8 @@ def main():
     cam.dist = cam.t_dist = dist
 
     hdr = ctx.texture((W, H), 4, dtype="f2")
-    hdr_fbo = ctx.framebuffer([hdr])
+    id_tex = ctx.texture((W, H), 1, dtype="f2")
+    hdr_fbo = ctx.framebuffer([hdr, id_tex])
     ldr = ctx.texture((W, H), 4)
     ldr_fbo = ctx.framebuffer([ldr])
     black = ctx.texture((1, 1), 4, b"\x00" * 4)
@@ -77,6 +78,13 @@ def main():
     frame.save(out)
     arr = np.asarray(frame, dtype=np.float32) / 255.0
     print(f"saved {out}  mean luminance={arr.mean():.4f}  max={arr.max():.3f}")
+
+    # feature-ID map (explain mode debug): distinct gray per id + histogram
+    ids = np.frombuffer(hdr_fbo.read(components=1, attachment=1, dtype="f2"),
+                        "<f2").reshape(H, W)[::-1].round().astype(np.uint8)
+    Image.fromarray(ids * 36, "L").save(Path(out).stem + "_ids.png")
+    uniq, counts = np.unique(ids, return_counts=True)
+    print("  feature ids:", {int(u): int(c) for u, c in zip(uniq, counts)})
 
 
 if __name__ == "__main__":

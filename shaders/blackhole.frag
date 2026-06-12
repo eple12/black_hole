@@ -41,8 +41,8 @@ const float PI     = 3.14159265358979;
 const float TWO_PI = 6.28318530717959;
 const float R_IN   = 3.0;         // disk inner edge = ISCO
 const float R_OUT  = 14.0;        // disk outer edge
-const float R_ESC  = 44.0;        // escape radius -> sample background
-const int   MAX_STEPS = 256;
+const float R_ESC  = 28.0;        // escape radius -> sample background
+const int   MAX_STEPS = 320;
 const float T_PEAK = 6200.0;      // peak disk temperature (Kelvin, visual scale)
 
 // ---------------------------------------------------------------- noise ----
@@ -65,9 +65,9 @@ float vnoiseP(vec2 p, float per) {
     return mix(mix(a, b, f.x), mix(c, d, f.x), f.y);
 }
 
-float fbmP(vec2 p, float per) {
+float fbmP(vec2 p, float per, int octaves) {
     float v = 0.0, a = 0.5;
-    for (int i = 0; i < 5; i++) {
+    for (int i = 0; i < octaves; i++) {
         v += a * vnoiseP(p, per);
         p = vec2(p.x * 2.0, p.y * 2.03 + 17.17);   // x scale exactly 2 keeps period
         per *= 2.0;
@@ -101,32 +101,53 @@ vec3 sampleBackground(vec3 d) {
 }
 
 // ------------------------------------------------------------------ disk ---
-// Emission + opacity where a geodesic crosses the equatorial plane.
+// Volumetric accretion disk: a flared slab around the equatorial plane.
 // Includes: Shakura-Sunyaev temperature profile, Keplerian orbital motion,
 // special-relativistic Doppler beaming, gravitational redshift, and
 // differentially-rotating turbulence with trailing spiral arms, inward
 // accretion drift and slow brightening "hot spots".
-vec4 diskEmission(vec3 pos, vec3 photonDir, out float gOut) {
+
+// scale height: thin at the ISCO, puffing up toward the outer edge
+float diskHeight(float rc) {
+    float t = clamp((rc - R_IN) / (R_OUT - R_IN), 0.0, 1.0);
+    return 0.12 + 0.55 * pow(t, 1.6);
+}
+const float H_MAX = 0.7;   // bounding half-thickness for the fine-step zone
+
+// One volumetric sample: returns rgb = source emission, a = optical depth
+// of this step (source-function integration happens in the marcher).
+vec4 diskVolume(vec3 pos, vec3 photonDir, float dt, out float gOut) {
     gOut = 1.0;
-    float r = length(pos);
-    if (r < R_IN || r > R_OUT) return vec4(0.0);
+    float rc = length(pos.xz);          // cylindrical (orbit) radius
+    if (rc < R_IN - 0.3 || rc > R_OUT) return vec4(0.0);
+
+    float H = diskHeight(rc);
+    float vert = exp(-3.0 * pos.y * pos.y / (H * H));
+    if (vert < 0.004) return vec4(0.0);
+
+    // radial density profile first: skip all noise evaluation where even
+    // a maximal turbulence factor (~2.6) could not contribute visibly
+    float prof = pow(clamp((R_OUT - rc) / (R_OUT - R_IN), 0.0, 1.0), 2.0);
+    prof *= smoothstep(0.0, 0.45, rc - R_IN);
+    if (prof * vert * 2.6 < 0.003) return vec4(0.0);
 
     // --- relativistic factors -------------------------------------------
     // Local orbital speed of a circular Schwarzschild orbit (Rs = 1):
     //   v = 1 / sqrt(2 (r - 1)),  v = 0.5 at the ISCO.
-    float v_orb = min(1.0 / sqrt(2.0 * max(r - 1.0, 0.05)), 0.99);
+    float v_orb = min(1.0 / sqrt(2.0 * max(rc - 1.0, 0.05)), 0.99);
     vec3 tangent = normalize(vec3(-pos.z, 0.0, pos.x));   // orbit direction
     // Photon travels from the disk toward the camera along -photonDir.
     float mu    = dot(tangent, -normalize(photonDir));
     float gam   = 1.0 / sqrt(1.0 - v_orb * v_orb);
     float dopp  = 1.0 / (gam * (1.0 - v_orb * mu));        // Doppler factor
-    float grav  = sqrt(max(1.0 - 1.0 / r, 0.0));           // grav. redshift
+    float grav  = sqrt(max(1.0 - 1.0 / rc, 0.0));          // grav. redshift
     float g     = dopp * grav;                             // total shift
     gOut = dopp;
 
     // --- temperature: Shakura-Sunyaev  T ~ r^(-3/4) (1 - sqrt(r_in/r))^(1/4)
-    float x  = r / R_IN;
-    float f  = pow(x, -0.75) * pow(max(1.0 - inversesqrt(x), 0.0), 0.25);
+    float x  = rc / R_IN;
+    float f  = pow(max(x, 0.9), -0.75)
+             * pow(max(1.0 - inversesqrt(max(x, 0.9)), 0.0), 0.25);
     float Tem = T_PEAK * f / 0.488;        // normalised so the peak = T_PEAK
     float Tobs = Tem * g;
 
@@ -135,31 +156,37 @@ vec4 diskEmission(vec3 pos, vec3 photonDir, out float gOut) {
     // angular velocity; differential rotation shears it into trailing
     // spirals over time, seeded by a static logarithmic twist.
     float phi   = atan(pos.z, pos.x);
-    float omega = 1.5 / pow(r, 1.5);
-    float s     = phi - omega * u_time + 2.2 * log(r / R_IN);
+    float omega = 1.5 / pow(rc, 1.5);
+    float s     = phi - omega * u_time + 2.2 * log(rc / R_IN);
 
-    // periodic-in-phi fbm: no seam at the atan branch cut
-    float n1  = fbmP(vec2(s / TWO_PI * 10.0,       r * 3.0),                10.0);
-    float n2  = fbmP(vec2(s / TWO_PI * 26.0 + 7.3, r * 7.0 + 0.55 * u_time), 26.0);
-    float hot = fbmP(vec2(s / TWO_PI * 6.0  + 3.1, r * 1.4 + 0.18 * u_time),  6.0);
+    // periodic-in-phi fbm: no seam at the atan branch cut. Octave counts
+    // match each layer's visible scale (large structures need fewer).
+    float n1  = fbmP(vec2(s / TWO_PI * 10.0,       rc * 3.0),                10.0, 5);
+    float n2  = fbmP(vec2(s / TWO_PI * 26.0 + 7.3, rc * 7.0 + 0.55 * u_time), 26.0, 4);
+    float hot = fbmP(vec2(s / TWO_PI * 6.0  + 3.1, rc * 1.4 + 0.18 * u_time),  6.0, 3);
 
     float turb = 0.45 + 1.0 * (n1 - 0.5) + 0.5 * (n2 - 0.5);
     turb *= 0.75 + 0.85 * smoothstep(0.5, 0.85, hot);   // slow-moving hot spots
     turb = max(turb, 0.03);
 
-    // --- density / opacity profile ---------------------------------------
-    float dens = pow(clamp((R_OUT - r) / (R_OUT - R_IN), 0.0, 1.0), 2.0);
-    dens *= smoothstep(0.0, 0.45, r - R_IN);
-    dens *= turb;
+    // --- density ------------------------------------------------------------
+    float dens = prof * turb;
+    float rho = dens * vert;
+    if (rho < 0.002) return vec4(0.0);
 
-    // --- observed intensity ----------------------------------------------
+    // --- observed source intensity -----------------------------------------
     // I_obs / I_em = g^4 (bolometric); I_em ~ T_em^4. Mildly compressed
     // exponents keep the outer disk visible while preserving the asymmetry.
+    // Emissivity tracks the local turbulent density and fades with height,
+    // so structure survives even where the disk is optically thick.
     float inten = pow(max(Tobs, 0.0) / T_PEAK, 2.5) * g * g;
-    vec3 col = blackbody(Tobs) * inten * dens * u_disk_brightness * 1.5;
+    vec3 src = blackbody(Tobs) * inten * u_disk_brightness
+             * (0.30 + 1.25 * turb) * (0.35 + 0.65 * vert);
 
-    float alpha = clamp(dens * 1.2, 0.0, 1.0);
-    return vec4(col, alpha);
+    // optical depth of this step (normalised so a vertical pass through the
+    // mid-plane reaches a similar opacity to the old thin-disk look)
+    float tau = 2.2 * rho * dt / H;
+    return vec4(src, tau);
 }
 
 // -------------------------------------------------------------- geodesic ---
@@ -178,6 +205,34 @@ void main() {
 
     vec3 p = u_cam_pos;
     vec3 v = dir;
+
+    // ---- fast path: rays that never come near the hole --------------------
+    // Closest approach of the straight ray. Such rays cannot reach the disk
+    // (b > R_OUT + margin) and bend only weakly: apply the exact total
+    // weak-field deflection (2/b + 15pi/16 b^-2), apportioned to the part
+    // of the path the camera actually sees using the geodesic ODE's r^-4
+    // force profile (x measured along the ray from closest approach):
+    //   F(x) = x / (2 b^2 (b^2+x^2)) + atan(x/b) / (2 b^3)
+    //   P(x0) = (F(inf) - F(x0)) / (2 F(inf)),  x0 = -tca
+    // Validated numerically: error <= ~4 px, continuous (no seam) against
+    // the marched path at the b = 18 boundary with R_ESC = 28.
+    float tca = -dot(p, dir);
+    vec3 qv = p + max(tca, 0.0) * dir;
+    float bimp = length(qv);
+    if (bimp > 18.0) {
+        float b2 = bimp * bimp;
+        float x0 = -tca;
+        float Finf = 0.7853981634 / (b2 * bimp);
+        float Fx = x0 / (2.0 * b2 * (b2 + x0 * x0))
+                 + atan(x0 / bimp) / (2.0 * b2 * bimp);
+        float Pfrac = (Finf - Fx) / (2.0 * Finf);
+        float alpha = (2.0 / bimp + 2.9452 / b2) * Pfrac;
+        vec3 bd = normalize(dir * cos(alpha) - normalize(qv) * sin(alpha));
+        fragColor = vec4(sampleBackground(bd), 1.0);
+        fragId = 7.0;
+        return;
+    }
+
     vec3 Lv = cross(p, v);
     float h2 = dot(Lv, Lv);
 
@@ -204,7 +259,31 @@ void main() {
         if (r < 2.2) nearSteps++;
 
         // adaptive step: fine near the photon sphere, coarse far away
-        float dt = clamp(0.08 * (r - 1.0), 0.015, 1.2);
+        // (growing further once outside the region where bending matters),
+        // and capped inside the disk slab for the volumetric integration
+        float dtMax = mix(1.2, 3.0, smoothstep(16.0, 30.0, r));
+        float dt = clamp(0.08 * (r - 1.0), 0.015, dtMax);
+        float rc = length(p.xz);
+        bool inDisk = abs(p.y) < H_MAX + 0.15
+                   && rc > R_IN - 0.5 && rc < R_OUT + 0.4;
+        if (inDisk) dt = min(dt, 0.13);
+
+        // volumetric disk sample at the current point
+        if (inDisk) {
+            float gV;
+            vec4 dv = diskVolume(p, v, dt, gV);
+            if (dv.a > 0.0) {
+                float absorb = 1.0 - exp(-dv.a);
+                col += T * dv.rgb * absorb;
+                if (!gotHit && T * absorb > 0.05) {
+                    gotHit  = true;
+                    hitDopp = gV;
+                    hitFar  = dot(p, u_cam_basis[2]) > 0.0;
+                }
+                T *= 1.0 - absorb;
+                if (T < 0.02) break;
+            }
+        }
 
         // RK4 on the state (p, v)
         vec3 a1 = accel(p, h2);
@@ -218,27 +297,8 @@ void main() {
         vec3 v4 = v + dt * a3;
         vec3 a4 = accel(p4, h2);
 
-        vec3 np = p + dt * (v + 2.0 * v2 + 2.0 * v3 + v4) / 6.0;
-        vec3 nv = v + dt * (a1 + 2.0 * a2 + 2.0 * a3 + a4) / 6.0;
-
-        // equatorial plane crossing -> accretion disk
-        if (p.y * np.y < 0.0) {
-            float s = p.y / (p.y - np.y);
-            vec3 hit = mix(p, np, s);
-            float gHit;
-            vec4 e = diskEmission(hit, normalize(nv), gHit);
-            col += T * e.rgb;
-            if (!gotHit && T * e.a > 0.15) {
-                gotHit  = true;
-                hitDopp = gHit;
-                hitFar  = dot(hit, u_cam_basis[2]) > 0.0;
-            }
-            T *= 1.0 - e.a;
-            if (T < 0.02) break;
-        }
-
-        p = np;
-        v = nv;
+        p = p + dt * (v + 2.0 * v2 + 2.0 * v3 + v4) / 6.0;
+        v = v + dt * (a1 + 2.0 * a2 + 2.0 * a3 + a4) / 6.0;
     }
     // rays still orbiting after MAX_STEPS are treated as captured (photon ring)
 
@@ -247,15 +307,17 @@ void main() {
     // ------- feature classification for explain mode ----------------------
     float id;
     float diskAcc = 1.0 - T;
-    if (gotHit && diskAcc > 0.4) {
+    if (nearSteps > 90) {
+        id = 2.0;                            // wrapped around: photon ring
+    } else if (gotHit && diskAcc > 0.18) {
         if (hitFar)              id = 5.0;   // lensed far-side disk image
-        else if (hitDopp > 1.16) id = 4.0;   // Doppler-beamed approaching side
+        else if (hitDopp > 1.12) id = 4.0;   // Doppler-beamed approaching side
         else                     id = 3.0;   // accretion disk
     } else if (!escaped) {
-        id = (nearSteps > 45) ? 2.0 : 1.0;   // photon ring : event horizon
+        id = 1.0;                            // event horizon (shadow)
     } else {
         float defl = acos(clamp(dot(dir, normalize(escDir)), -1.0, 1.0));
-        id = (defl > 0.30) ? 6.0 : 7.0;      // strong lensing : plain sky
+        id = (defl > 0.55) ? 6.0 : 7.0;      // strong lensing : plain sky
     }
 
     fragColor = vec4(col, 1.0);

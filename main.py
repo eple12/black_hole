@@ -11,12 +11,16 @@ Controls
   B             bloom on/off          R            render scale 1.0/0.75/0.5
   F             fullscreen            Esc          quit
 """
+import math
+import os
 from pathlib import Path
 
 import moderngl
 import moderngl_window as mglw
+import numpy as np
 
 import assets
+import cinema
 from camera import OrbitCamera
 from hud import HUD
 
@@ -69,6 +73,20 @@ class BlackHoleApp(mglw.WindowConfig):
         self.sim_time = 0.0
         self.bloom_on = True
         self.auto_orbit = True
+        self.explain = True
+        self.mouse = (0, 0)
+        self.director = cinema.Director()
+        self._bars = 0.0
+        self._fade = 0.0
+        if os.environ.get("BH_CINEMA"):     # start directly in cinematic mode
+            self.auto_orbit = False
+            self.director.start()
+
+        # async hover-ID readback (PBO): collect last frame's result instead
+        # of stalling the pipeline with a synchronous read
+        self._id_buf = self.ctx.buffer(reserve=2)
+        self._id_pending = False
+        self._last_hover = 0
         self.render_scale = 1.0
         self._scales = [1.0, 0.75, 0.5]
         self.fps = 0.0
@@ -84,19 +102,25 @@ class BlackHoleApp(mglw.WindowConfig):
         for tex, fbo in self._fbos.values():
             fbo.release()
             tex.release()
+        if getattr(self, "id_tex", None) is not None:
+            self.id_tex.release()
         self._fbos = {}
         w, h = self.wnd.buffer_size
         sw = max(int(w * self.render_scale), 64)
         sh = max(int(h * self.render_scale), 36)
         bw, bh = max(sw // 2, 32), max(sh // 2, 18)
 
-        def make(name, size):
+        def make(name, size, extra=None):
             tex = self.ctx.texture(size, 4, dtype="f2")
             tex.filter = (moderngl.LINEAR, moderngl.LINEAR)
             tex.repeat_x = tex.repeat_y = False
-            self._fbos[name] = (tex, self.ctx.framebuffer([tex]))
+            attachments = [tex] + (extra or [])
+            self._fbos[name] = (tex, self.ctx.framebuffer(attachments))
 
-        make("scene", (sw, sh))
+        # second attachment: per-pixel feature ID for explain mode
+        self.id_tex = self.ctx.texture((sw, sh), 1, dtype="f2")
+        self.id_tex.filter = (moderngl.NEAREST, moderngl.NEAREST)
+        make("scene", (sw, sh), extra=[self.id_tex])
         make("bloom_a", (bw, bh))
         make("bloom_b", (bw, bh))
         self._scene_size = (sw, sh)
@@ -109,9 +133,22 @@ class BlackHoleApp(mglw.WindowConfig):
     def on_render(self, time, frame_time):
         dt = min(frame_time, 0.1)
         self.sim_time += dt * self.time_scale
-        if self.auto_orbit:
-            self.camera.auto_orbit(dt)
+
+        if self.director.active:
+            yaw, pitch, dist, fov, fade = self.director.update(dt)
+            c = self.camera
+            c.yaw = c.t_yaw = yaw
+            c.pitch = c.t_pitch = pitch
+            c.dist = c.t_dist = dist
+            c.fov = fov
+            self._fade = fade
+        else:
+            self._fade = 0.0
+            if self.auto_orbit:
+                self.camera.auto_orbit(dt)
         self.camera.update(dt)
+        target_bars = 1.0 if self.director.active else 0.0
+        self._bars += (target_bars - self._bars) * min(dt * 4.0, 1.0)
 
         # FPS (EMA over 0.5 s windows)
         self._fps_acc += frame_time
@@ -175,7 +212,8 @@ class BlackHoleApp(mglw.WindowConfig):
         self.comp_prog["u_bloom_strength"].value = 0.8 if self.bloom_on else 0.0
         self.fs_comp.render(mode=moderngl.TRIANGLES, vertices=3)
 
-        # 4) HUD overlay
+        # 4) HUD overlay + explain-mode callout
+        w, h = self.wnd.size
         if self.hud.visible:
             self.hud.update_panel([
                 f"FPS {self.fps:5.1f}   scale {self.render_scale:.2f}",
@@ -183,11 +221,36 @@ class BlackHoleApp(mglw.WindowConfig):
                 f"time scale {self.time_scale:.2f}   (Left/Right)",
                 f"bloom {'on ' if self.bloom_on else 'off'} (B)   "
                 f"orbit {'on' if self.auto_orbit else 'off'} (Space)",
+                f"explain {'on ' if self.explain else 'off'} (E)   "
+                f"cinema {'on ' if self.director.active else 'off'} (C)",
                 "drag rotate   wheel zoom",
                 "R res scale   F fullscreen   Esc quit",
             ])
-        w, h = self.wnd.size
+            hover = (self._read_hover_id(scene_fbo)
+                     if self.explain and not self.director.active else 0)
+            self.hud.callout.update(dt, hover, self.mouse, w, h)
         self.hud.render(w, h)
+        self.hud.render_cinema(w, h, self._bars, self._fade)
+
+    def _read_hover_id(self, scene_fbo):
+        """Feature ID under the cursor, read asynchronously via a PBO.
+        Returns last frame's value (one frame of latency is invisible —
+        the callout needs 0.18 s of hover stability anyway)."""
+        if self._id_pending:
+            self._last_hover = int(round(float(
+                np.frombuffer(self._id_buf.read(), "<f2")[0])))
+            self._id_pending = False
+        mx, my = self.mouse
+        w, h = self.wnd.size
+        sw, sh = self._scene_size
+        if w < 1 or h < 1:
+            return 0
+        px = min(max(int(mx / w * sw), 0), sw - 1)
+        py = min(max(int(my / h * sh), 0), sh - 1)
+        scene_fbo.read_into(self._id_buf, viewport=(px, sh - 1 - py, 1, 1),
+                            components=1, attachment=1, dtype="f2")
+        self._id_pending = True
+        return self._last_hover
 
     # ------------------------------------------------------------ input ----
     def on_key_event(self, key, action, modifiers):
@@ -196,6 +259,14 @@ class BlackHoleApp(mglw.WindowConfig):
             return
         if key == keys.H:
             self.hud.toggle()
+        elif key == keys.E:
+            self.explain = not self.explain
+        elif key == keys.C:
+            if self.director.active:
+                self._exit_cinema()
+            else:
+                self.auto_orbit = False
+                self.director.start()
         elif key == keys.SPACE:
             self.auto_orbit = not self.auto_orbit
         elif key == keys.UP:
@@ -218,11 +289,26 @@ class BlackHoleApp(mglw.WindowConfig):
             except Exception:
                 pass
 
+    def on_mouse_position_event(self, x, y, dx, dy):
+        self.mouse = (x, y)
+
+    def _exit_cinema(self):
+        """Hand control back to the user without a camera jump."""
+        self.director.stop()
+        c = self.camera
+        c.t_yaw, c.t_pitch, c.t_dist = c.yaw, c.pitch, c.dist
+        c.fov = math.radians(60.0)
+
     def on_mouse_drag_event(self, x, y, dx, dy):
+        self.mouse = (x, y)
+        if self.director.active:
+            self._exit_cinema()
         self.auto_orbit = False
         self.camera.rotate(dx, dy)
 
     def on_mouse_scroll_event(self, x_offset, y_offset):
+        if self.director.active:
+            self._exit_cinema()
         self.camera.zoom(y_offset)
 
     def on_mouse_press_event(self, x, y, button):
